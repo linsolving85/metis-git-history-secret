@@ -1,0 +1,103 @@
+name: units
+on:
+  pull_request:
+    paths:
+      - 'units/**'
+      - 'testdata/broken-units/**'
+      - 'images/**'
+      - 'cmd/**'
+      - 'internal/**'
+      - 'e2e/**'
+      - 'world/**'
+      - 'spec/**'
+      - 'scripts/**'
+      - 'go.mod'
+      - 'go.sum'
+      - 'web/**'
+      - '.github/workflows/units.yml'
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build metis-unit
+        run: go build -o /tmp/metis-unit ./cmd/metis-unit
+      - name: Build local images
+        run: scripts/build-local-images.sh units/* testdata/broken-units/*
+      - name: Map preview must render
+        run: |
+          for u in units/*/; do
+            echo "== $u"
+            /tmp/metis-unit map "$u" --out "$RUNNER_TEMP/map.png"
+          done
+      - name: Example units must pass
+        run: |
+          for u in units/*/; do
+            echo "== $u"
+            /tmp/metis-unit test --allow-local --solver-image metis-local/solver:dev "$u"
+          done
+      - name: Broken units must fail verification (exit 1)
+        run: |
+          for u in testdata/broken-units/*/; do
+            echo "== $u"
+            rc=0
+            /tmp/metis-unit test --allow-local --solver-image metis-local/solver:dev "$u" || rc=$?
+            if [ "$rc" -ne 1 ]; then
+              echo "expected exit 1 for $u, got $rc"
+              exit 1
+            fi
+          done
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: pw
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      METIS_TEST_DB_URL: postgres://postgres:pw@localhost:5432/postgres?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build local images
+        run: scripts/build-local-images.sh units/*
+      - name: End-to-end (platform API completes the example units)
+        run: go test -tags e2e ./e2e/ -v -timeout 20m
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci
+      - name: Install Playwright browser
+        working-directory: web
+        run: npx playwright install --with-deps chromium
+      - name: End-to-end (browser game completes the example units)
+        working-directory: web
+        run: npm run e2e
+      - name: Upload Playwright report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            web/playwright-report
+            web/e2e-logs
+          retention-days: 7
